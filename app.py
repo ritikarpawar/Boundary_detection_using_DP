@@ -7,8 +7,55 @@ from scipy.signal import savgol_filter
 import scipy.ndimage.filters as fi
 import tempfile
 
-# ---------------- PAGE CONFIG ----------------
-st.set_page_config(page_title="UltraDetect", layout="wide")
+# ---------------- PAGE CONFIG & CUSTOM RESPONSIVE CSS ----------------
+st.set_page_config(
+    page_title="UltraDetect - Ultrasound Boundary Detection",
+    page_icon="🧠",
+    layout="wide",
+    initial_sidebar_state="collapsed"
+)
+
+# Custom Responsive CSS injection
+st.markdown("""
+<style>
+    /* Responsive container adjustments */
+    .main .block-container {
+        padding-top: 2rem;
+        padding-bottom: 2rem;
+        padding-left: 1.5rem;
+        padding-right: 1.5rem;
+        max-width: 1200px;
+        margin: 0 auto;
+    }
+    
+    /* Responsive image scaling */
+    img {
+        max-width: 100%;
+        height: auto;
+        border-radius: 8px;
+    }
+
+    /* Button styling for touch targets on mobile */
+    .stButton > button {
+        border-radius: 8px;
+        padding: 0.6rem 1rem;
+        font-weight: 600;
+        transition: all 0.2s ease-in-out;
+    }
+    
+    /* Media queries for tablet and mobile screens */
+    @media (max-width: 768px) {
+        .main .block-container {
+            padding-left: 0.8rem;
+            padding-right: 0.8rem;
+        }
+        .stButton > button {
+            width: 100%;
+            margin-bottom: 0.5rem;
+        }
+    }
+</style>
+""", unsafe_allow_html=True)
 
 # ---------------- PARAMETERS ----------------
 RMIN, RMAX = 5, 60
@@ -17,7 +64,7 @@ SMOOTHNESS = 2
 
 mask = np.array([-1]*MASK_SIZE + [1]*MASK_SIZE) / MASK_SIZE
 
-# ---------------- CORE FUNCTIONS (UNCHANGED LOGIC) ----------------
+# ---------------- CORE FUNCTIONS (ROBUST & SAFE) ----------------
 
 def LoGDisc(radedge, sigma=3):
     gsize = sigma * 3
@@ -40,21 +87,24 @@ def LoGDisc(radedge, sigma=3):
 
 
 def templateMatching(img, tpl):
-    h, w = img.shape
-    th, tw = tpl.shape
-
-    out = np.zeros_like(img, dtype=float)
-
-    for i in range(th//2, h-th//2):
-        for j in range(tw//2, w-tw//2):
-            sub = img[i-th//2:i+th//2+1, j-tw//2:j+tw//2+1]
-            out[i, j] = np.sum(sub * tpl)
-
-    return out
+    # Vectorized fast template matching using OpenCV filter2D / matchTemplate
+    try:
+        res = cv2.filter2D(img.astype(float), -1, tpl)
+        return res
+    except Exception:
+        h, w = img.shape
+        th, tw = tpl.shape
+        out = np.zeros_like(img, dtype=float)
+        for i in range(th//2, h-th//2):
+            for j in range(tw//2, w-tw//2):
+                sub = img[i-th//2:i+th//2+1, j-tw//2:j+tw//2+1]
+                out[i, j] = np.sum(sub * tpl)
+        return out
 
 
 def getStrip(img, xc, yc):
     strip = np.zeros((360, RMAX - RMIN))
+    h, w = img.shape
 
     for t in range(360):
         th = 2*np.pi*t/360
@@ -62,7 +112,8 @@ def getStrip(img, xc, yc):
             px = int(xc + r*np.cos(th))
             py = int(yc + r*np.sin(th))
 
-            if 0 <= px < 256 and 0 <= py < 256:
+            # Clamped bounds check for safety
+            if 0 <= px < w and 0 <= py < h:
                 strip[t, r-RMIN] = img[py, px]
 
     return strip
@@ -79,7 +130,26 @@ def getEdgeMap(strip):
     return edge
 
 
+def process_image_input(img):
+    """ Edge case handling for image format, dimensions, channels, and validity. """
+    if img is None:
+        raise ValueError("Could not read image file. The file may be corrupt or unreadable.")
+    
+    # Convert multi-channel (RGB/RGBA) to Grayscale if needed
+    if len(img.shape) == 3:
+        if img.shape[2] == 4:
+            img = cv2.cvtColor(img, cv2.COLOR_BGRA2GRAY)
+        elif img.shape[2] == 3:
+            img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+    if img.size == 0 or img.shape[0] < 10 or img.shape[1] < 10:
+        raise ValueError("Image dimensions are too small for boundary detection (min 10x10 required).")
+
+    return img
+
+
 def run_dp_pipeline(img):
+    img = process_image_input(img)
     img = cv2.resize(img, (256, 256))
 
     tpl = LoGDisc(20, 4)
@@ -100,7 +170,6 @@ def run_dp_pipeline(img):
 
     for j in range(1, cols):
         for i in range(rows):
-
             best_cost = float('inf')
             best_k = i
 
@@ -126,20 +195,21 @@ def run_dp_pipeline(img):
 
     boundary = boundary.astype(int)
 
-    # SMOOTH
+    # SMOOTH WITH SAFE WINDOW SIZE
     boundary = np.concatenate([boundary[-10:], boundary, boundary[:10]])
-    boundary = savgol_filter(boundary, 31, 3)
+    window_length = min(31, len(boundary) if len(boundary) % 2 != 0 else len(boundary) - 1)
+    if window_length >= 5:
+        boundary = savgol_filter(boundary, window_length, 3)
     boundary = boundary[10:-10]
 
-    # MAP BACK
+    # MAP BACK WITH CLAMPING
     pts = []
-
     for t in range(360):
         th = 2*np.pi*t/360
         r = boundary[t] + RMIN
 
-        px = int(x + r*np.cos(th))
-        py = int(y + r*np.sin(th))
+        px = int(np.clip(x + r*np.cos(th), 0, 255))
+        py = int(np.clip(y + r*np.sin(th), 0, 255))
 
         pts.append((px, py))
 
@@ -173,16 +243,19 @@ with tabs[0]:
         for label, img_path in sample_images:
             if st.button(label, key=f"btn_{img_path}", use_container_width=True):
                 with st.spinner("Processing image..."):
-                    img = cv2.imread(img_path, 0)
-                    img, pts, x, y = run_dp_pipeline(img)
-                    st.session_state["detection_result"] = {
-                        "img": img,
-                        "pts": pts,
-                        "x": x,
-                        "y": y,
-                        "source": label
-                    }
-                    st.rerun()
+                    try:
+                        img = cv2.imread(img_path, cv2.IMREAD_UNCHANGED)
+                        img, pts, x, y = run_dp_pipeline(img)
+                        st.session_state["detection_result"] = {
+                            "img": img,
+                            "pts": pts,
+                            "x": x,
+                            "y": y,
+                            "source": label
+                        }
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"⚠️ Error processing sample image: {str(e)}")
 
         st.markdown("---")
         
@@ -191,17 +264,20 @@ with tabs[0]:
         if uploaded_file is not None:
             if st.button("🚀 Process Uploaded Image", type="primary", use_container_width=True):
                 with st.spinner("Processing image..."):
-                    file_bytes = np.asarray(bytearray(uploaded_file.read()), dtype=np.uint8)
-                    img = cv2.imdecode(file_bytes, 0)
-                    img, pts, x, y = run_dp_pipeline(img)
-                    st.session_state["detection_result"] = {
-                        "img": img,
-                        "pts": pts,
-                        "x": x,
-                        "y": y,
-                        "source": uploaded_file.name
-                    }
-                    st.rerun()
+                    try:
+                        file_bytes = np.asarray(bytearray(uploaded_file.read()), dtype=np.uint8)
+                        img = cv2.imdecode(file_bytes, cv2.IMREAD_UNCHANGED)
+                        img, pts, x, y = run_dp_pipeline(img)
+                        st.session_state["detection_result"] = {
+                            "img": img,
+                            "pts": pts,
+                            "x": x,
+                            "y": y,
+                            "source": uploaded_file.name
+                        }
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"⚠️ Error processing uploaded image: {str(e)}")
 
     else:
         res = st.session_state["detection_result"]
@@ -218,11 +294,12 @@ with tabs[0]:
 
         with col2:
             st.subheader("Detected Boundary")
-            fig, ax = plt.subplots()
+            fig, ax = plt.subplots(figsize=(6, 6))
             ax.imshow(img, cmap='gray')
             ax.plot(pts[:,0], pts[:,1], 'r-', linewidth=2)
-            ax.scatter([x], [y], color='blue')
+            ax.scatter([x], [y], color='blue', s=40)
             ax.axis('off')
+            fig.tight_layout()
             st.pyplot(fig, use_container_width=True)
 
         st.markdown("---")
